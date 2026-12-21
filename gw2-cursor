@@ -1,0 +1,1267 @@
+#!/usr/bin/python3
+r"""gw2-cursor - a native X11 stand-in for YoloMouse, for Guild Wars 2 on Linux.
+
+YoloMouse replaces the in-game cursor by hooking SetCursor inside the game. That
+needs DLL injection, which Wine does not do for a game that is already running,
+and YoloMouse's D3D fallback overlay renders black on XWayland here. This tool
+takes the other route that GW2 players use on Linux: a small, click-through,
+always-on-top X11 window that draws the cursor image at the pointer position.
+On KWin, override-redirect windows live in OverlayLayer, so it shows above a
+fullscreen game.
+
+Cursor art is read straight from YoloMouse's own .cur files (Program Files\
+YoloMouse\Cursors) or any .cur/.png.
+"""
+
+import argparse
+import fcntl
+import glob
+import os
+import select
+import signal
+import struct
+import sys
+import threading
+import time
+import zlib
+
+from Xlib import X, XK, display
+from Xlib.ext import record, shape
+from Xlib.protocol import request
+
+
+# ---------------------------------------------------------------- image input
+
+def _png_read(path):
+    data = open(path, "rb").read()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG")
+    i, w, h, idat, depth, ctype = 8, 0, 0, b"", 8, 6
+    while i < len(data):
+        ln = struct.unpack(">I", data[i:i + 4])[0]
+        typ = data[i + 4:i + 8]
+        chunk = data[i + 8:i + 8 + ln]
+        if typ == b"IHDR":
+            w, h, depth, ctype = struct.unpack(">IIBB", chunk[:10])
+        elif typ == b"IDAT":
+            idat += chunk
+        i += 12 + ln
+    raw = zlib.decompress(idat)
+    bpp = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[ctype]
+    stride = w * bpp
+    out = bytearray(w * h * 4)
+    prev = bytearray(stride)
+    pos = 0
+    for y in range(h):
+        f = raw[pos]
+        pos += 1
+        line = bytearray(raw[pos:pos + stride])
+        pos += stride
+        if f == 1:
+            for x in range(bpp, stride):
+                line[x] = (line[x] + line[x - bpp]) & 0xFF
+        elif f == 2:
+            for x in range(stride):
+                line[x] = (line[x] + prev[x]) & 0xFF
+        elif f == 3:
+            for x in range(stride):
+                a = line[x - bpp] if x >= bpp else 0
+                line[x] = (line[x] + ((a + prev[x]) >> 1)) & 0xFF
+        elif f == 4:
+            for x in range(stride):
+                a = line[x - bpp] if x >= bpp else 0
+                b = prev[x]
+                c = prev[x - bpp] if x >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                line[x] = (line[x] + pr) & 0xFF
+        prev = line
+        for x in range(w):
+            s = x * bpp
+            o = (y * w + x) * 4
+            if ctype == 6:
+                out[o:o + 4] = line[s:s + 4]
+            elif ctype == 2:
+                out[o] = line[s]; out[o + 1] = line[s + 1]; out[o + 2] = line[s + 2]; out[o + 3] = 255
+            elif ctype == 0:
+                g = line[s]; out[o] = out[o + 1] = out[o + 2] = g; out[o + 3] = 255
+            elif ctype == 4:
+                g, a = line[s], line[s + 1]
+                out[o] = out[o + 1] = out[o + 2] = g; out[o + 3] = a
+    return w, h, bytes(out)
+
+
+def _cur_read(path):
+    """Parse a Windows .cur (ICO container); returns the largest image."""
+    data = open(path, "rb").read()
+    if data[:4] != b"\x00\x00\x02\x00":
+        raise ValueError("not a .cur")
+    count = struct.unpack("<H", data[4:6])[0]
+    entries = []
+    for i in range(count):
+        o = 6 + i * 16
+        w, h, _colors, _res, hx, hy, size, off = struct.unpack("<BBBBHHII", data[o:o + 16])
+        entries.append((w or 256, h or 256, hx, hy, off, size))
+    w, h, hx, hy, off, size = max(entries, key=lambda e: e[0] * e[1])
+    blob = data[off:off + size]
+    hdr = struct.unpack("<IiiHHIIiiII", blob[:40])
+    bw, bh, bpp = hdr[1], hdr[2], hdr[4]
+    real_h = abs(bh) // 2
+    if bpp != 32:
+        raise ValueError("only 32-bit .cur supported")
+    px = blob[40:40 + bw * real_h * 4]
+    if len(px) < bw * real_h * 4:
+        raise ValueError("truncated .cur image data")
+    out = bytearray(bw * real_h * 4)
+    for y in range(real_h):
+        src = (real_h - 1 - y) * bw * 4
+        for x in range(bw):
+            b, g, r, a = px[src + x * 4:src + x * 4 + 4]
+            o = (y * bw + x) * 4
+            out[o:o + 4] = bytes((r, g, b, a))
+    return bw, real_h, hx, hy, bytes(out)
+
+
+def load_cursor(path):
+    if path.lower().endswith(".png"):
+        w, h, rgba = _png_read(path)
+        return w, h, w // 2, h // 2, rgba
+    return _cur_read(path)
+
+
+def scale(w, h, rgba, factor):
+    if factor == 1.0:
+        return w, h, rgba
+    nw, nh = max(1, int(w * factor)), max(1, int(h * factor))
+    out = bytearray(nw * nh * 4)
+    for y in range(nh):
+        sy = min(h - 1, int(y / factor))
+        for x in range(nw):
+            sx = min(w - 1, int(x / factor))
+            s = (sy * w + sx) * 4
+            o = (y * nw + x) * 4
+            out[o:o + 4] = rgba[s:s + 4]
+    return nw, nh, bytes(out)
+
+
+def cursor_variants(path):
+    """Cursor art to cycle with the Variation key: same file name in the sibling
+    style folders (circle/fat/sharp...), else the other frames next to it."""
+    path = os.path.abspath(os.path.expanduser(path))
+    folder, name = os.path.dirname(path), os.path.basename(path)
+    out = [path]
+    try:
+        for sib in sorted(os.listdir(os.path.dirname(folder))):
+            cand = os.path.abspath(os.path.join(os.path.dirname(folder), sib, name))
+            if os.path.isfile(cand) and cand != path:
+                out.append(cand)
+    except OSError:
+        pass
+    if len(out) > 1:
+        return out
+    try:
+        for f in sorted(os.listdir(folder)):
+            cand = os.path.abspath(os.path.join(folder, f))
+            if f.lower().endswith((".cur", ".png")) and cand != path:
+                out.append(cand)
+    except OSError:
+        pass
+    return out
+
+
+CONFIG_DIR = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config"),
+    "gw2-cursor")
+
+
+def save_setting(key, value):
+    """Remember one setting in the file the tray and launcher share."""
+    path = os.path.join(CONFIG_DIR, "config")
+    conf = {}
+    try:
+        with open(path) as fh:
+            for line in fh:
+                if "=" in line and not line.lstrip().startswith("#"):
+                    k, v = line.split("=", 1)
+                    conf[k.strip()] = v.strip()
+    except OSError:
+        pass
+    conf[key] = str(value)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            for k in ("cursor", "scale"):
+                if k in conf:
+                    fh.write("%s=%s\n" % (k, conf[k]))
+    except OSError:
+        pass
+
+
+# -------------------------------------------------------------------- X plumbing
+
+def argb_visual(d):
+    for depth in d.screen().allowed_depths:
+        if depth.depth == 32:
+            for v in depth.visuals:
+                try:
+                    if v.visual_class == X.TrueColor:
+                        return v
+                except AttributeError:
+                    return v
+    raise SystemExit("no 32-bit ARGB visual on this display")
+
+
+def find_window(d, name):
+    root = d.screen().root
+
+    def walk(win, depth=0):
+        try:
+            nm = win.get_full_property(d.intern_atom("_NET_WM_NAME"), 0)
+            caption = nm.value.decode("utf-8", "replace") if nm else ""
+        except Exception:
+            caption = ""
+        if caption == name:
+            g = win.get_geometry()
+            return win, g
+        queue = [(c, depth + 1) for c in win.query_tree().children]
+        while queue:
+            child, dpt = queue.pop(0)
+            if dpt > 6:
+                continue
+            try:
+                nm = child.get_full_property(d.intern_atom("_NET_WM_NAME"), 0)
+                cap = nm.value.decode("utf-8", "replace") if nm else ""
+            except Exception:
+                cap = ""
+            if cap == name:
+                return child, child.get_geometry()
+            try:
+                queue.extend((c, dpt + 1) for c in child.query_tree().children)
+            except Exception:
+                pass
+        return None, None
+
+    return walk(root)
+
+
+class XShim:
+    """The two things python-xlib cannot do: SHAPE input regions and cursors."""
+
+    def __init__(self):
+        import ctypes
+        import ctypes.util
+        self.c = ctypes
+        self.x11 = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
+        self.xext = ctypes.CDLL(ctypes.util.find_library("Xext") or "libXext.so.6")
+        self.x11.XOpenDisplay.restype = ctypes.c_void_p
+        # a bad shape request must not kill the tool
+        self._err = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(lambda d_, e: 0)
+        self.x11.XSetErrorHandler.argtypes = [ctypes.c_void_p]
+        self.x11.XSetErrorHandler(self._err)
+        self.dpy = self.x11.XOpenDisplay(None)
+        if not self.dpy:
+            raise OSError("cannot open display")
+        self.x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        self.x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        self.root = self.x11.XDefaultRootWindow(self.dpy)
+        self.x11.XCreatePixmap.restype = ctypes.c_ulong
+        self.x11.XCreatePixmap.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_uint,
+                                           ctypes.c_uint, ctypes.c_uint]
+        self.x11.XCreateGC.restype = ctypes.c_void_p
+        self.x11.XCreateGC.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
+        self.x11.XSetForeground.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+        self.x11.XFillRectangle.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p,
+                                            ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint]
+        self.x11.XCreatePixmapCursor.restype = ctypes.c_ulong
+        self.x11.XCreatePixmapCursor.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+                                                 ctypes.c_void_p, ctypes.c_void_p,
+                                                 ctypes.c_uint, ctypes.c_uint]
+        self.x11.XDefineCursor.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
+        self.x11.XFlush.argtypes = [ctypes.c_void_p]
+        self.xfixes = ctypes.CDLL(ctypes.util.find_library("Xfixes") or "libXfixes.so.3")
+        self.xfixes.XFixesCreateRegion.restype = ctypes.c_ulong
+        self.xfixes.XFixesCreateRegion.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+        self.xfixes.XFixesSetWindowShapeRegion.argtypes = [ctypes.c_void_p, ctypes.c_ulong,
+                                                           ctypes.c_int, ctypes.c_int,
+                                                           ctypes.c_int, ctypes.c_ulong]
+        self.xfixes.XFixesHideCursor.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        self.xfixes.XFixesShowCursor.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        self.xext.XShapeGetRectangles.restype = ctypes.c_void_p
+        self.xext.XShapeGetRectangles.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int,
+                                                  ctypes.POINTER(ctypes.c_int),
+                                                  ctypes.POINTER(ctypes.c_int)]
+        import struct as _s
+        self.x11.XBlackPixel.restype = ctypes.c_ulong
+        self.x11.XBlackPixel.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self._s = _s
+        self._ctypes = ctypes
+
+    def click_through(self, wid):
+        """Empty input region: every click falls through to the game."""
+        region = self.xfixes.XFixesCreateRegion(self.dpy, None, 0)
+        self.xfixes.XFixesSetWindowShapeRegion(self.dpy, wid, 2, 0, 0, region)   # ShapeInput
+        self.x11.XFlush(self.dpy)
+
+    def input_rect_count(self, wid):
+        n = self._ctypes.c_int()
+        order = self._ctypes.c_int()
+        self.xext.XShapeGetRectangles(self.dpy, wid, 2, self._ctypes.byref(n), self._ctypes.byref(order))
+        return n.value
+
+    def blank_cursor(self):
+        """1x1 transparent cursor, so the game's own cursor is not drawn under ours."""
+        pix = self.x11.XCreatePixmap(self.dpy, self.root, 1, 1, 1)
+        gc = self.x11.XCreateGC(self.dpy, pix, 0, None)
+        self.x11.XSetForeground(self.dpy, gc, 0)
+        self.x11.XFillRectangle(self.dpy, pix, gc, 0, 0, 1, 1)
+        blk = self._ctypes.c_ulong(0)
+        return self.x11.XCreatePixmapCursor(self.dpy, pix, pix,
+                                            self._ctypes.byref(blk), self._ctypes.byref(blk), 0, 0)
+
+    def set_window_cursor(self, wid, cursor, flush=True):
+        self.x11.XDefineCursor(self.dpy, wid, cursor)
+        if flush:
+            self.x11.XFlush(self.dpy)
+
+    def flush(self):
+        self.x11.XFlush(self.dpy)
+
+    def hide_cursor(self, wid):
+        """XFixes hide flag: the game's cursor is not drawn at all.
+
+        Unlike blanking the cursor resource (which Wine's per-frame SetCursor
+        undoes), a hidden window never shows a cursor, whatever gets set on it.
+        """
+        self.xfixes.XFixesHideCursor(self.dpy, wid)
+        self.x11.XFlush(self.dpy)
+
+    def show_cursor(self, wid):
+        self.xfixes.XFixesShowCursor(self.dpy, wid)
+        self.x11.XFlush(self.dpy)
+
+
+# --------------------------------------------------------------- real keyboard
+class RawMotion:
+    """Wake on physical pointer motion, with the position in the event.
+
+    Wine selects pointer motion on the game window, so ordinary X motion events
+    stop there and never reach the root, and polling the pointer costs a round
+    trip plus up to a whole poll interval of lag (measured here: 157 us mean,
+    0.7 ms at p99, against 83 us for the move itself). XI2 events are delivered
+    to any client that selects them on the root whatever the pointer sits on.
+    XI_RawMotion only says "it moved" and still needs the query; XI_Motion
+    carries the root coordinates, which is the position for free.
+    """
+
+    XI_MOTION = 6            # XI_Motion: absolute root coordinates in the event
+    XI_RAW_MOTION = 17       # XI_RawMotion: "the pointer moved", no position
+    XI_ALL_MASTER_DEVICES = 1
+
+    def __init__(self):
+        import ctypes
+        import ctypes.util
+        self.c = ctypes
+        self.x11 = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
+        self.xi = ctypes.CDLL(ctypes.util.find_library("Xi") or "libXi.so.6")
+        self.x11.XOpenDisplay.restype = ctypes.c_void_p
+        self.x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        self.x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        self.x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        self.x11.XConnectionNumber.restype = ctypes.c_int
+        self.x11.XConnectionNumber.argtypes = [ctypes.c_void_p]
+        self.x11.XPending.argtypes = [ctypes.c_void_p]
+        self.x11.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        self.x11.XFlush.argtypes = [ctypes.c_void_p]
+        self.x11.XGetEventData.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        self.x11.XGetEventData.restype = ctypes.c_int
+        self.x11.XFreeEventData.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        self.x11.XQueryExtension.argtypes = [ctypes.c_void_p, ctypes.c_char_p,
+                                             ctypes.POINTER(ctypes.c_int),
+                                             ctypes.POINTER(ctypes.c_int),
+                                             ctypes.POINTER(ctypes.c_int)]
+        self.dpy = self.x11.XOpenDisplay(None)
+        if not self.dpy:
+            raise OSError("cannot open display")
+        self.root = self.x11.XDefaultRootWindow(self.dpy)
+
+        op, ev, err = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+        self.xi_opcode = 0
+        if self.x11.XQueryExtension(self.dpy, b"XInputExtension",
+                                    ctypes.byref(op), ctypes.byref(ev), ctypes.byref(err)):
+            self.xi_opcode = op.value
+
+        class Mask(ctypes.Structure):
+            _fields_ = [("deviceid", ctypes.c_int), ("mask_len", ctypes.c_int),
+                        ("mask", ctypes.POINTER(ctypes.c_ubyte))]
+
+        class Cookie(ctypes.Structure):
+            """XGenericEventCookie, as XNextEvent leaves it."""
+            _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong),
+                        ("send_event", ctypes.c_int), ("display", ctypes.c_void_p),
+                        ("extension", ctypes.c_int), ("evtype", ctypes.c_int),
+                        ("cookie", ctypes.c_uint), ("data", ctypes.c_void_p)]
+
+        class DeviceEvent(ctypes.Structure):
+            """XIDeviceEvent, the payload behind a cookie, up to root_y."""
+            _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong),
+                        ("send_event", ctypes.c_int), ("display", ctypes.c_void_p),
+                        ("extension", ctypes.c_int), ("evtype", ctypes.c_int),
+                        ("time", ctypes.c_ulong), ("deviceid", ctypes.c_int),
+                        ("sourceid", ctypes.c_int), ("detail", ctypes.c_int),
+                        ("root", ctypes.c_ulong), ("event", ctypes.c_ulong),
+                        ("child", ctypes.c_ulong), ("root_x", ctypes.c_double),
+                        ("root_y", ctypes.c_double)]
+
+        self._cookie = Cookie
+        self._device = DeviceEvent
+        wanted = (self.XI_MOTION, self.XI_RAW_MOTION)
+        words = max(wanted) // 8 + 1
+        bits = (ctypes.c_ubyte * words)()
+        for n in wanted:
+            bits[n // 8] |= 1 << (n % 8)
+        mask = Mask(self.XI_ALL_MASTER_DEVICES, words, bits)
+        self.xi.XISelectEvents.argtypes = [ctypes.c_void_p, ctypes.c_ulong,
+                                           ctypes.POINTER(Mask), ctypes.c_int]
+        self.xi.XISelectEvents(self.dpy, self.root, ctypes.byref(mask), 1)
+        self.x11.XFlush(self.dpy)
+        self.fd = self.x11.XConnectionNumber(self.dpy)
+        # an XEvent is 24 longs; the cookie at its head is what we read
+        self._ev = (ctypes.c_long * 24)()
+
+    def _drain(self):
+        """Read what arrived: (moved, (x, y) or None for the newest motion)."""
+        moved = False
+        coords = None
+        for _ in range(4096):
+            if not self.x11.XPending(self.dpy):
+                break
+            self.x11.XNextEvent(self.dpy, self.c.byref(self._ev))
+            moved = True
+            cookie = self._cookie.from_buffer(self._ev)
+            if (cookie.type != 2 or cookie.extension != self.xi_opcode
+                    or cookie.evtype != self.XI_MOTION):
+                continue
+            if not self.x11.XGetEventData(self.dpy, self.c.byref(cookie)):
+                continue
+            try:
+                dev = self.c.cast(cookie.data, self.c.POINTER(self._device)).contents
+                x, y = int(round(dev.root_x)), int(round(dev.root_y))
+                # Never trust a parsed offset blindly: a bad read would park the
+                # art somewhere random, and the query path is always correct.
+                if dev.root == self.root and 0 <= x < 8192 and 0 <= y < 8192:
+                    coords = (x, y)
+            finally:
+                self.x11.XFreeEventData(self.dpy, self.c.byref(cookie))
+        return moved, coords
+
+    def wait(self, timeout):
+        """Block up to timeout; (moved, position or None) with events drained."""
+        try:
+            ready, _, _ = select.select([self.fd], [], [], timeout)
+        except (OSError, ValueError):
+            time.sleep(timeout)
+            return False, None
+        if not ready:
+            return False, None
+        moved, coords = self._drain()
+        if not moved:
+            # readable but nothing to read: do not spin on a broken connection
+            time.sleep(0.002)
+        return moved, coords
+
+
+class CursorBlanker:
+    """Re-apply the blank cursor on a window list a few times a second.
+
+    The XFixes hide flag is what actually keeps the game's cursor off screen;
+    this is insurance for windows Wine re-creates, and it has to keep up with
+    Wine's per-frame SetCursor. All targets share one flush per pass: one
+    flush per window was thousands of round trips a second through the same
+    Xwayland that feeds the game's input.
+
+    It runs on the caller's thread. A Python thread waking 300 times a second
+    competes for the GIL, and it does so exactly when a pointer event has just
+    arrived, so the move waited behind the blanker: that was the measured lag.
+    """
+
+    def __init__(self, shim, cursor):
+        self.shim = shim
+        self.cursor = cursor
+        self.targets = []
+
+    def pass_once(self):
+        wrote = False
+        for wid in self.targets:
+            try:
+                self.shim.set_window_cursor(wid, self.cursor, flush=False)
+                wrote = True
+            except Exception:
+                pass
+        if wrote:
+            try:
+                self.shim.flush()         # one flush per pass, not per window
+            except Exception:
+                pass
+
+
+class HotkeyWatcher:
+    """Report a real Ctrl+Alt+3 press by reading /dev/input/event* directly.
+
+    The session here is KWin on Wayland: keys go compositor -> Wine and never
+    pass through Xwayland's passive-grab path, so an X grab only ever saw
+    synthetic XTest presses. Reading the keyboard devices bypasses both the
+    compositor and Wine, and needs no grab (so the game still gets its keys).
+    """
+
+    EV_SYN, EV_KEY = 0, 1
+    CTRL, ALT, THREE = (29, 97), (56, 100), (4,)     # KEY_* codes
+    MINUS, PLUS = (12, 74), (13, 78)                 # - _  and  = +  (keypad too)
+    SPARE = 67                                       # KEY_F9: unbound in GW2
+    EVENT = struct.Struct("llHHi")
+
+    def __init__(self):
+        self.fds = {}
+        self.held = set()
+        self.debug = bool(os.environ.get("GW2_CURSOR_KEYS"))
+        self.modifier_ok = False      # Ctrl+Alt seen in X, when the device shows none
+        self._last_scan = 0.0
+        self._last_fire = {}
+        self._scan()
+
+    @property
+    def ok(self):
+        return bool(self.fds)
+
+    @staticmethod
+    def _bits(fd, ev, size=96):
+        buf = bytearray(size)
+        try:
+            fcntl.ioctl(fd, 0x80000000 | (size << 16) | (0x45 << 8) | (0x20 + ev), buf)
+        except OSError:
+            return None
+        return buf
+
+    @staticmethod
+    def _has(bits, code):
+        return bool(bits[code // 8] >> (code % 8) & 1)
+
+    def _scan(self):
+        self._last_scan = time.time()
+        for path in sorted(glob.glob("/dev/input/event*")):
+            if path in self.fds:
+                continue
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError:
+                continue
+            evs = self._bits(fd, self.EV_SYN)
+            keys = self._bits(fd, self.EV_KEY)
+            if (not evs or not keys or not evs[0] & 0x02        # has EV_KEY
+                    or not self._has(keys, 30)                  # KEY_A: a keyboard
+                    or not self._has(keys, 4)                   # KEY_3
+                    or not self._has(keys, 56)):                # KEY_LEFTALT
+                os.close(fd)
+                continue
+            self.fds[path] = fd
+
+    def poll(self, timeout):
+        """Wait up to timeout seconds; the action a fresh press asks for.
+
+        "next" cycles the art (alt+3 / F9), "bigger" and "smaller" resize it
+        (alt+= and alt+-).  None when nothing was pressed.
+        """
+        if time.time() - self._last_scan > 10.0:
+            self._scan()
+        if not self.fds:
+            time.sleep(timeout)
+            return None
+        ready, _, _ = select.select(list(self.fds.values()), [], [], timeout)
+        action = None
+        for fd in ready:
+            try:
+                data = os.read(fd, self.EVENT.size * 128)
+            except OSError:
+                continue
+            for off in range(0, len(data) - self.EVENT.size + 1, self.EVENT.size):
+                _, _, typ, code, value = self.EVENT.unpack_from(data, off)
+                if typ != self.EV_KEY:
+                    continue
+                if self.debug:
+                    print("key device %s code=%d value=%d" %
+                          (os.path.basename(self.fds.get(fd, "?")), code, value),
+                          file=sys.stderr, flush=True)
+                if code in self.CTRL:
+                    self._hold("ctrl", value)
+                elif code in self.ALT:
+                    self._hold("alt", value)
+                elif value != 1:
+                    continue                # release or auto-repeat: not a new press
+                else:
+                    act = None
+                    if self.alt_held() or self.combo():
+                        if code in self.MINUS:
+                            act = "smaller"
+                        elif code in self.PLUS:
+                            act = "bigger"
+                        elif code in self.THREE:
+                            act = "next"
+                    if act is None and code == self.SPARE:
+                        act = "next"
+                    if act is None:
+                        continue
+                    # A pass-through keyboard device can deliver the same press
+                    # twice; one step per physical press is what we want.
+                    now = time.time()
+                    if now - self._last_fire.get(act, 0.0) > 0.2:
+                        self._last_fire[act] = now
+                        action = act
+        return action
+
+    def _hold(self, name, value):
+        if value:
+            self.held.add(name)
+        else:
+            self.held.discard(name)
+
+    def combo(self):
+        """Ctrl+Alt held, according to the device stream or to the X server.
+
+        The keyboard on this machine reaches evdev through a virtual
+        "Keyboard passthrough" node that delivers the keys but no modifier
+        presses, so a device-only match never fires; the X modifier state
+        stands in for the Ctrl and Alt the stream never reports.
+        """
+        return {"ctrl", "alt"} <= self.held or self.modifier_ok
+
+    def alt_held(self):
+        """Alt on its own, for Alt+3: the Ctrl key of this keyboard never
+        reaches the device stream, so alt+3 is the closest pair that works."""
+        return "alt" in self.held
+
+
+# ------------------------------------------------------- keys from the server
+class RecordHotkey:
+    """The variation key from the X server's own event stream (RECORD).
+
+    Ctrl and Alt never reach X while the game has the focus: /dev/input and
+    RECORD both show the bare digit and no modifier press at all, so a
+    Ctrl+Alt+3 match cannot fire here. RECORD does see every key the game
+    gets, so it also takes a lone key that the game leaves unused.
+    """
+
+    def __init__(self, keycode, spare=None):
+        self.keycode = keycode
+        self.spare = spare
+        self.debug = bool(os.environ.get("GW2_CURSOR_KEYS"))
+        self.fired = 0
+        self.error = None
+        self._down = False
+        self._spare_down = False
+        try:
+            self._d = display.Display()
+            self._ctx = self._d.record_create_context(0, [record.AllClients], [{
+                "core_requests": (0, 0),
+                "core_replies": (0, 0),
+                "ext_requests": (0, 0, 0, 0),
+                "ext_replies": (0, 0, 0, 0),
+                "delivered_events": (0, 0),
+                "device_events": (X.KeyPress, X.KeyRelease),
+                "errors": (0, 0),
+                "client_started": False,
+                "client_died": False,
+            }])
+        except Exception as exc:
+            self.error = "%s: %s" % (type(exc).__name__, exc)
+            return
+        threading.Thread(target=self._run, name="record", daemon=True).start()
+
+    @property
+    def ok(self):
+        return self.error is None
+
+    def _run(self):
+        try:
+            self._d.record_enable_context(self._ctx, self._callback)
+        except Exception as exc:
+            self.error = "%s: %s" % (type(exc).__name__, exc)
+
+    def _callback(self, reply):
+        if reply["category"] != record.FromServer or reply.get("client_swapped"):
+            return
+        data = reply["data"]
+        for off in range(0, len(data) - 31, 32):
+            kc = data[off + 1]
+            typ = data[off] & 0x7F
+            if self.debug:
+                print("record kc=%d type=%s state=0x%x" %
+                      (kc, "press" if typ == X.KeyPress else "release",
+                       data[off + 28] | (data[off + 29] << 8)),
+                      file=sys.stderr, flush=True)
+            if kc == self.spare:
+                if typ == X.KeyRelease:
+                    self._spare_down = False
+                elif typ == X.KeyPress and not self._spare_down:
+                    self._spare_down = True
+                    self.fired += 1
+                continue
+            if kc != self.keycode:
+                continue
+            if typ == X.KeyRelease:
+                self._down = False
+            elif typ == X.KeyPress:
+                if self._down:              # auto-repeat, not a new press
+                    continue
+                self._down = True
+                # core event layout: state is a Card16 at byte 28
+                state = data[off + 28] | (data[off + 29] << 8)
+                if (state & (X.ControlMask | X.Mod1Mask)) == (X.ControlMask | X.Mod1Mask):
+                    self.fired += 1
+
+    def poll(self, timeout=0.0):
+        if self.fired:
+            self.fired = 0
+            return True
+        if timeout:
+            time.sleep(timeout)
+        return False
+
+
+# -------------------------------------------------- real global shortcut (KWin)
+class PortalHotkey:
+    """Ctrl+Alt+3 through KWin's org.freedesktop.portal.GlobalShortcuts.
+
+    Nothing below the compositor reliably sees this combo here: an X passive
+    grab never gets real keys (they go KWin -> Wine), and reading /dev/input can
+    come up empty when another process (Steam's input layer, the Wine session)
+    holds the device. So ask the compositor to bind the shortcut and hand us an
+    Activated signal. KWin then consumes the key globally, the way YoloMouse's
+    own Variation hotkey behaves.
+    """
+
+    ACTION = "next-variation"
+
+    def __init__(self, trigger="CTRL+ALT+3",
+                 description="Guild Wars 2 cursor: next variation", timeout=180.0):
+        self.fired = 0
+        self.session = None
+        self.bound = None
+        self.registered = False
+        self.error = None
+        self.trigger = trigger
+        self.description = description
+        self.timeout = timeout
+        self._ctx = None
+        self._pending = {}
+        try:
+            self._setup()
+        except Exception as exc:
+            self.error = "%s: %s" % (type(exc).__name__, exc)
+
+    # -- dbus. Everything is asynchronous: KWin answers BindShortcuts with a
+    #    "set shortcut" dialog, and the answer can arrive minutes later.
+    def _call(self, token, send, callback):
+        path = "/org/freedesktop/portal/desktop/request/%s/%s" % (self._sender, token)
+        self._pending[path] = (callback, time.time() + self.timeout)
+        send()
+
+    def _response(self, response, results, path=None):
+        entry = self._pending.pop(path, None)
+        if entry is None:
+            return
+        try:
+            entry[0](int(response), results)
+        except Exception as exc:
+            self.error = "%s: %s" % (type(exc).__name__, exc)
+
+    def _create_session(self):
+        import dbus
+        token = "gw2cursor_%d" % os.getpid()
+        opts = dbus.Dictionary({
+            "handle_token": dbus.String(token, variant_level=1),
+            # without a session token the portal asserts and aborts outright
+            "session_handle_token": dbus.String(token, variant_level=1),
+        }, signature="sv")
+        self._call(token, lambda: self._gs.CreateSession(opts), self._on_session)
+
+    def _on_session(self, response, results):
+        if response != 0:
+            self.error = "CreateSession refused (response %d)" % response
+            return
+        self.session = str(results["session_handle"])
+        self._bind()
+
+    def _bind(self):
+        import dbus
+        token = "gw2bind_%d" % os.getpid()
+        shortcut = (dbus.String(self.ACTION), dbus.Dictionary({
+            "description": dbus.String(self.description, variant_level=1),
+            "preferred_trigger": dbus.String(self.trigger, variant_level=1),
+        }, signature="sv"))
+        opts = dbus.Dictionary({"handle_token": dbus.String(token, variant_level=1)},
+                               signature="sv")
+        self._call(token,
+                   lambda: self._gs.BindShortcuts(
+                       self.session, dbus.Array([shortcut], signature="(sa{sv})"),
+                       "", opts),
+                   self._on_bind)
+
+    def _on_bind(self, response, results):
+        if response != 0:
+            self.error = "shortcut refused (response %d)" % response
+            return
+        self.registered = True
+        for sid, props in results.get("shortcuts") or []:
+            if str(sid) == self.ACTION:
+                # Only what KWin actually assigned counts, and that stays
+                # empty until somebody picks a key for the action.
+                self.bound = str(props.get("trigger") or "") or None
+
+    def _setup(self):
+        import dbus
+        import dbus.mainloop.glib
+        from gi.repository import GLib
+
+        dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+        self._ctx = GLib.MainContext.default()
+        self.bus = dbus.SessionBus()
+        self._sender = self.bus.get_unique_name()[1:].replace(".", "_")
+        self._gs = dbus.Interface(
+            self.bus.get_object("org.freedesktop.portal.Desktop",
+                                "/org/freedesktop/portal/desktop"),
+            "org.freedesktop.portal.GlobalShortcuts")
+        self.bus.add_signal_receiver(
+            self._activated, signal_name="Activated",
+            dbus_interface="org.freedesktop.portal.GlobalShortcuts",
+            bus_name="org.freedesktop.portal.Desktop")
+        self.bus.add_signal_receiver(
+            self._response, signal_name="Response",
+            dbus_interface="org.freedesktop.portal.Request",
+            bus_name="org.freedesktop.portal.Desktop", path_keyword="path")
+        self._create_session()
+
+    def _activated(self, session, shortcut_id, timestamp, options):
+        if self.session and str(session) == self.session and str(shortcut_id) == self.ACTION:
+            self.fired += 1
+
+    def poll(self, timeout=0.0):
+        if self._ctx is not None:
+            while self._ctx.pending():
+                self._ctx.iteration(False)
+            now = time.time()
+            for path, (_, deadline) in list(self._pending.items()):
+                if now > deadline:
+                    self._pending.pop(path, None)
+                    if not self.error:
+                        self.error = "no answer from KWin (shortcut dialog not accepted?)"
+        if self.fired:
+            self.fired = 0
+            return True
+        if timeout:
+            time.sleep(timeout)
+        return False
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Draw a YoloMouse/GW2 cursor over Guild Wars 2.")
+    ap.add_argument("--cursor", "-c", required=True, help="path to a .cur or .png cursor")
+    ap.add_argument("--scale", "-s", type=float, default=1.0,
+                    help="draw at this multiple of the file's native size "
+                         "(alt+= / alt+- change it in game)")
+    ap.add_argument("--window", "-w", default="Guild Wars 2", help="window title to cover")
+    ap.add_argument("--region", default="", help="X,Y,W,H to cover instead of the window geometry")
+    ap.add_argument("--keep-real-cursor", action="store_true", help="do not hide the game's own cursor")
+    ap.add_argument("--center", action="store_true",
+                    help="center the art on the pointer instead of the file's hotspot (marker/diamond icons)")
+    ap.add_argument("--fps", type=int, default=500,
+                    help="pointer polling rate when no XInput motion arrives")
+    ap.add_argument("--stats", action="store_true", help="print the achieved update rate")
+    ap.add_argument("--quiet", action="store_true")
+    args = ap.parse_args()
+    # Mutable so alt+= / alt+- (and the tray's -/+ entries) can resize at runtime.
+    scl = [min(4.0, max(0.25, args.scale))]
+
+    def decode(path):
+        cw, ch, chx, chy, rgba = load_cursor(os.path.expanduser(path))
+        cw, ch, rgba = scale(cw, ch, rgba, scl[0])
+        chx, chy = int(chx * scl[0]), int(chy * scl[0])
+        if args.center:
+            chx, chy = cw // 2, ch // 2
+        # X wants BGRA order in 32bpp ZPixmap
+        # ARGB visuals want premultiplied alpha, .cur/.png art is straight alpha
+        buf = bytearray(len(rgba))
+        for i in range(0, len(rgba), 4):
+            r, g, b, a = rgba[i:i + 4]
+            if a != 255:
+                r = r * a // 255
+                g = g * a // 255
+                b = b * a // 255
+            buf[i:i + 4] = bytes((b, g, r, a))
+        return cw, ch, chx, chy, bytes(buf)
+
+    w, h, hx, hy, bgra = decode(args.cursor)
+
+    d = display.Display()
+    root = d.screen().root
+
+    if args.region:
+        rx, ry, rw, rh = [int(v) for v in args.region.split(",")]
+        win = None
+    else:
+        win, geom = find_window(d, args.window)
+        if win is None:
+            raise SystemExit("window %r not found - is the game running?" % args.window)
+        g = win.get_geometry()
+        t = win
+        rx = ry = 0
+        while True:
+            gg = t.get_geometry()
+            rx += gg.x
+            ry += gg.y
+            parent = t.query_tree().parent
+            if parent is None or parent.id == root.id:
+                break
+            t = parent
+        rw, rh = g.width, g.height
+
+    vis = argb_visual(d)
+    cmap = root.create_colormap(vis.visual_id, X.AllocNone)
+    ov = root.create_window(rx, ry, w, h, 0, 32, X.InputOutput, vis.visual_id,
+                            colormap=cmap, background_pixel=0, border_pixel=0,
+                            override_redirect=1, event_mask=X.ExposureMask)
+    gc = ov.create_gc()
+
+    def paint():
+        ov.put_image(gc, 0, 0, w, h, X.ZPixmap, 32, 0, bgra)
+
+    def apply_cursor(path):
+        """Swap the drawn art in place (window grows/shrinks to fit)."""
+        nonlocal w, h, hx, hy, bgra, last
+        nw, nh, nhx, nhy, nbg = decode(path)
+        if (nw, nh) != (w, h):
+            ov.configure(width=nw, height=nh)
+            d.sync()
+        w, h, hx, hy, bgra = nw, nh, nhx, nhy, nbg
+        last = None
+        paint()
+        d.sync()
+
+    ov.map()
+    d.sync()
+    paint()
+    d.sync()
+
+    shim = None
+    try:
+        shim = XShim()
+        shim.click_through(ov.id)
+    except Exception as exc:
+        print("warning: shape/cursor shim unavailable (%s) - overlay may eat clicks" % exc,
+              file=sys.stderr)
+
+    hide_own = bool(shim and not args.keep_real_cursor and win is not None)
+    hidden = []
+    blanker = None
+    if hide_own:
+        # Wine re-asserts GW2's cursor on its own schedule, and Xwayland does not
+        # reliably honour XFixesHideCursor, so hold a blank 1x1 cursor on the
+        # same windows from a second X connection as well.
+        try:
+            shim2 = XShim()
+            blanker = CursorBlanker(shim2, shim2.blank_cursor())
+            # The overlay is ours: nothing else ever sets its cursor, so its
+            # blank goes on once instead of 300 times a second with the game's.
+            blanker.shim.set_window_cursor(ov.id, blanker.cursor)
+        except Exception as exc:
+            print("note: blanker unavailable (%s)" % exc, file=sys.stderr)
+    shown = False
+    last = None
+    delay = 1.0 / max(10, args.fps)
+    if not args.quiet:
+        print("gw2-cursor: %dx%d cursor over %r at %d,%d %dx%d" % (w, h, args.window, rx, ry, rw, rh))
+        print("ctrl-c to stop")
+
+    # YoloMouse uses Ctrl+Alt+3 for Variation; YoloMouse itself cannot reach into
+    # the running game, so the overlay takes the key and cycles the art instead.
+    variants = cursor_variants(args.cursor)
+    vi = 0
+
+    def cycle():
+        nonlocal vi
+        vi = (vi + 1) % len(variants)
+        try:
+            apply_cursor(variants[vi])
+            force_poll[0] = True        # re-seat the art even if the pointer is still
+            if not args.quiet:
+                print("gw2-cursor: variation %d/%d  %s" %
+                      (vi + 1, len(variants), os.path.basename(os.path.dirname(variants[vi]))))
+                sys.stdout.flush()
+        except Exception as exc:
+            print("could not load %s (%s)" % (variants[vi], exc), file=sys.stderr)
+
+    SIZE_STEP = 0.1
+
+    def resize(delta):
+        """Grow or shrink the drawn art a step, keeping the pointer hotspot."""
+        new = round(min(4.0, max(0.25, scl[0] + delta)), 2)
+        if abs(new - scl[0]) < 1e-6:
+            if not args.quiet:
+                print("gw2-cursor: size %d%% is the limit" % round(new * 100))
+                sys.stdout.flush()
+            return
+        scl[0] = new
+        try:
+            apply_cursor(variants[vi])
+            force_poll[0] = True        # re-seat the art even if the pointer sits still
+            save_setting("scale", "%g" % new)
+            if not args.quiet:
+                print("gw2-cursor: size %d%%  (%dx%d)" % (round(new * 100), w, h))
+                sys.stdout.flush()
+        except Exception as exc:
+            print("could not resize %s (%s)" % (variants[vi], exc), file=sys.stderr)
+
+    keys = HotkeyWatcher()
+    try:
+        raw = RawMotion()
+    except Exception as exc:
+        raw = None
+        print("note: no XInput raw motion (%s) - polling the pointer" % exc, file=sys.stderr)
+    # Loop cadences. A pointer event ends the wait immediately, so these only
+    # set how often background work runs; none of them delays a move. Each is
+    # the slowest rate that still does its job: the blanker is the one thing
+    # that has to keep up with Wine, and a warp is the only pointer change X
+    # does not report as motion.
+    BLANK_INTERVAL = 0.0033     # blank-cursor re-assert while the game is covered
+    POLL_INTERVAL = 0.030       # warp fallback while the pointer is in the game
+    POLL_AWAY = 0.100           # nothing is drawn elsewhere: 10 Hz is plenty
+    SLOW_INTERVAL = 0.016       # portal, keyboard, X events, hide re-assert
+    portal = PortalHotkey()
+    if not args.quiet:
+        print("ctrl+alt+3: asking KWin for a global shortcut (accept its dialog if one appears)")
+    keycode = d.keysym_to_keycode(XK.string_to_keysym("3"))
+    hot = X.ControlMask | X.Mod1Mask
+    grab_live = False
+    spare = d.keysym_to_keycode(XK.string_to_keysym("F9"))
+    rec = RecordHotkey(keycode, spare)
+    if not args.quiet and rec.ok:
+        print("ctrl+alt+3 also watched on the X server's RECORD stream")
+    if not args.quiet and keys.ok:
+        # Measured with two independent recorders: Alt and Shift arrive in the
+        # device stream, Ctrl never does, so ctrl+alt+3 cannot be recognised.
+        print("alt+3 cycles as well, or F9 (this keyboard's Ctrl never "
+              "reaches the input stream)")
+        print("alt+= makes the cursor bigger, alt+- smaller")
+    if portal.bound:
+        print("ctrl+alt+3 bound by KWin as %s  (global shortcut portal)" % portal.bound)
+    if keys.ok:
+        if not args.quiet and len(variants) > 1:
+            print("ctrl+alt+3 cycles %d cursor variations  (keyboard read directly)" % len(variants))
+    if not portal.bound:
+        # Grab it in X as well: the modifiers arrive there even when the
+        # keyboard device carries only the key, and X delivers the grabbed
+        # combo to us instead of the game, the way YoloMouse takes its own.
+        try:
+            root.change_attributes(event_mask=X.KeyPressMask)
+            for extra in (0, X.LockMask, X.Mod2Mask, X.LockMask | X.Mod2Mask):
+                root.grab_key(keycode, hot | extra, False, X.GrabModeAsync, X.GrabModeAsync)
+            d.sync()
+            grab_live = True
+        except Exception as exc:
+            print("warning: could not grab ctrl+alt+3 (%s)" % exc, file=sys.stderr)
+
+    # Kill -USR1 cycles too: a way to exercise the swap without a keypress.
+    last_fire = {}
+    sig_flag = [False]
+    reported = set()
+    try:
+        signal.signal(signal.SIGUSR1, lambda *_: sig_flag.__setitem__(0, True))
+    except (ValueError, OSError):
+        pass
+
+    def fire(action="next"):
+        now = time.time()
+        if now - last_fire.get(action, 0.0) < 0.35:
+            return
+        last_fire[action] = now
+        if action == "bigger":
+            resize(SIZE_STEP)
+        elif action == "smaller":
+            resize(-SIZE_STEP)
+        else:
+            cycle()
+
+    try:
+        loops = 0
+        polls = 0
+        direct = 0
+        updates = 0
+        stat_at = time.monotonic()
+        cpu_at = os.times()
+        next_slow = 0.0
+        next_poll = 0.0
+        next_blank = 0.0
+        last_hide = 0.0
+        last_walk = 0.0
+        inside = False
+        force_poll = [True]
+        while True:
+            # --- fast path: follow the pointer ---------------------------------
+            action = None
+            # A pointer event ends this wait at once, so its length only sets
+            # the background rate: no part of it delays a move.
+            moved, xy = False, None
+            if raw is not None:
+                moved, xy = raw.wait(BLANK_INTERVAL if (blanker is not None and inside)
+                                     else (POLL_INTERVAL if inside else POLL_AWAY))
+            elif keys.ok:
+                action = keys.poll(delay)
+            else:
+                time.sleep(delay)
+            loops += 1
+
+            now = time.monotonic()
+            # A position that arrived inside an XInput2 event costs nothing, so
+            # only ask the server when nothing carried one. Most wakeups belong
+            # to the blanker, not the pointer, and those ask nothing at all.
+            got = xy
+            if got is None and (raw is None or moved or force_poll[0] or now >= next_poll):
+                p = root.query_pointer()
+                got = (p.root_x, p.root_y)
+                polls += 1
+            if got is not None:
+                force_poll[0] = False
+                px, py = got
+                inside = rx <= px < rx + rw and ry <= py < ry + rh
+                next_poll = now + (POLL_INTERVAL if inside else POLL_AWAY)
+                if xy is not None:
+                    direct += 1
+                    if direct == 1 and not args.quiet:
+                        print("gw2-cursor: positions arrive in the XInput2 event "
+                              "(no round trip per move)")
+                        sys.stdout.flush()
+                if inside:
+                    if not shown:
+                        ov.map()
+                        d.flush()
+                        shown = True
+                    pos = (px - hx, py - hy)
+                    if pos != last:
+                        ov.configure(x=pos[0], y=pos[1])
+                        d.flush()
+                        last = pos
+                        updates += 1
+                elif shown:
+                    ov.unmap()
+                    d.flush()
+                    shown = False
+
+            if blanker is not None and inside and now >= next_blank:
+                next_blank = now + BLANK_INTERVAL
+                blanker.pass_once()
+
+            # --- housekeeping, only every few ms ---------------------------------
+            if now < next_slow:
+                continue
+            next_slow = now + SLOW_INTERVAL
+            if keys.ok:
+                try:
+                    keys.modifier_ok = (root.query_pointer().mask & hot) == hot
+                except Exception:
+                    keys.modifier_ok = False
+                action = keys.poll(0.0) or action
+            if portal.poll():
+                action = action or "next"
+            if rec.poll():
+                action = action or "next"
+            if portal.bound and "bound" not in reported:
+                reported.add("bound")
+                print("ctrl+alt+3 bound by KWin as %s  (global shortcut portal)" % portal.bound)
+            elif portal.registered and "unassigned" not in reported:
+                reported.add("unassigned")
+                print("ctrl+alt+3: portal action has no key; the gw2-cursor "
+                      "KWin script supplies it")
+            if portal.error and "err" not in reported:
+                reported.add("err")
+                print("note: KWin global shortcut portal: %s" % portal.error, file=sys.stderr)
+            if sig_flag[0]:
+                sig_flag[0] = False
+                action = action or "next"
+            if action:
+                fire(action)
+            while d.pending_events():
+                ev = d.next_event()
+                if ev.type == X.Expose:
+                    paint()
+                elif (grab_live and ev.type == X.KeyPress and ev.detail == keycode
+                      and (ev.state & ~(X.LockMask | X.Mod2Mask)) == hot):
+                    fire()
+            if hide_own and inside:
+                if not hidden or now - last_walk >= 1.0:
+                    # Wine re-sets GW2's cursor every frame, so blanking the
+                    # cursor resource loses the race and you see two
+                    # cursors. XFixesHideCursor is a hide flag instead: a
+                    # hidden window draws no cursor at all and SetCursor
+                    # changes nothing. It only applies to the window under
+                    # the pointer, so hide the game's whole child chain.
+                    # Pointer hit-testing cannot see the game's draw window
+                    # while the overlay is on top, so take the window tree:
+                    # the game window and its mapped descendants.
+                    last_walk = now
+                    want = []
+                    queue, depth = [win], 0
+                    while queue and depth < 4:
+                        nxt = []
+                        for wobj in queue:
+                            if wobj.id in want:
+                                continue
+                            want.append(wobj.id)
+                            try:
+                                for c in wobj.query_tree().children:
+                                    if c.get_attributes().map_state == 2:
+                                        nxt.append(c)
+                            except Exception:
+                                pass
+                        queue = nxt
+                        depth += 1
+                    hidden[:] = want
+                    if blanker is not None:
+                        blanker.targets = list(want)
+                    if "hid" not in reported:
+                        reported.add("hid")
+                        print("hiding the game's own cursor on %d window(s)" % len(want))
+                if now - last_hide >= 0.1:
+                    # A hide can be lost when Wine re-creates a window; keep
+                    # re-asserting, but never un-hide while running.
+                    last_hide = now
+                    for w_id in hidden:
+                        shim.hide_cursor(w_id)
+            if args.stats and now - stat_at >= 2.0:
+                span = now - stat_at
+                t = os.times()
+                cpu = (t.user - cpu_at.user) + (t.system - cpu_at.system)
+                cpu_at = t
+                print("gw2-cursor: %d moves/s, %d polls/s, %d direct/s, %d wakes/s, %.1f%% cpu" %
+                      (updates / span, polls / span, direct / span, loops / span,
+                       100.0 * cpu / span))
+                sys.stdout.flush()
+                loops = polls = direct = updates = 0
+                stat_at = now
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            ov.unmap()
+            d.sync()
+        except Exception:
+            pass
+        # never leave the game without a cursor if we exit while hidden
+        for w_id in list(hidden):
+            try:
+                shim.show_cursor(w_id)
+            except Exception:
+                pass
+        del hidden[:]
+
+
+if __name__ == "__main__":
+    main()

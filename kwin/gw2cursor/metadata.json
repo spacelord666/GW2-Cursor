@@ -1,0 +1,12 @@
+{
+  "KPackageStructure": "KWin/Script",
+  "X-Plasma-API": "javascript",
+  "KPlugin": {
+    "Id": "gw2cursor",
+    "Name": "GW2 Cursor Variation",
+    "Description": "Ctrl+Alt+3 cycles the gw2-cursor overlay art",
+    "Icon": "input-mouse",
+    "License": "MIT",
+    "Version": "1.0"
+  }
+}
